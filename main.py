@@ -1,244 +1,147 @@
-"""Command-line entry point.
+"""Main script for the EV battery current estimation pipeline.
 
-Examples
---------
+Run the full pipeline:
+    python main.py
     python main.py --data data/raw/dataset.csv
-    python main.py --data data/raw/dataset.csv --stage clean
-    python main.py --data data/raw/dataset.csv --stage model --no-tune
-
-Stages
-------
-clean     clean the raw file, write the data-quality report
-explore   clean + exploratory figures
-baseline  clean + chronological split + training-mean baseline
-model     clean + features + physics calibration + Random Forest + error analysis
-all       everything above (default)
+    python main.py --no-tune    # skip Random Forest grid search (fast run)
 """
-
-from __future__ import annotations
 
 import argparse
 import random
-import sys
 
 import numpy as np
-import pandas as pd
 
-from src import config, diagnostics, exploration, modeling, quality
-from src.cleaning import add_elapsed_time, clean_telemetry
-from src.features import build_features
-from src.io import DataLoadError, load_raw_data
-from src.plotting import apply_style
-from src.reporting import save_table
-
-METHODS = ("baseline", "linear", "physics", "rf")
-
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="EV telemetry analysis: cleaning, exploration and modelling."
-    )
-    parser.add_argument(
-        "--data",
-        default=str(config.RAW_DATA_DIR / "dataset.csv"),
-        help="Path to the raw telemetry CSV (default: data/raw/dataset.csv).",
-    )
-    parser.add_argument(
-        "--stage",
-        choices=["clean", "explore", "baseline", "model", "all"],
-        default="all",
-        help="Pipeline stage to run (default: all).",
-    )
-    parser.add_argument(
-        "--test-fraction",
-        type=float,
-        default=config.TEST_FRACTION,
-        help="Fraction of the latest observations used for testing (default: 0.2).",
-    )
-    parser.add_argument(
-        "--no-tune",
-        action="store_true",
-        help="Skip the Random Forest grid search (fast smoke run).",
-    )
-    return parser.parse_args(argv)
+from src.cleaning import (
+    DATA_PATH,
+    GROUP_COL,
+    TABLE_DIR,
+    TIME_COL,
+    build_quality_table,
+    build_trip_table,
+    clean_data,
+    load_data,
+)
+from src.modeling import (
+    RANDOM_SEED,
+    TEST_FRACTION,
+    add_features,
+    analyze_errors,
+    evaluate_all_models,
+    split_by_time,
+    split_per_trip,
+    split_summary,
+)
+from src.plots import (
+    apply_style,
+    plot_eco_comparison,
+    plot_error_analysis,
+    plot_model_comparison,
+    plot_pedal_response,
+    plot_prediction_window,
+    plot_trip_timeseries,
+    plot_voltage_quality,
+)
 
 
-def set_seeds(seed: int = config.RANDOM_SEED) -> None:
-    """Fix every random seed used by the pipeline for reproducibility."""
-    random.seed(seed)
-    np.random.seed(seed)
+def parse_args():
+    """Read optional command-line arguments."""
+    parser = argparse.ArgumentParser(description="EV battery current estimation pipeline.")
+    parser.add_argument("--data", default=str(DATA_PATH), help="Path to raw CSV file.")
+    parser.add_argument("--no-tune", action="store_true", help="Skip Random Forest grid search.")
+    return parser.parse_args()
 
 
-def report_cleaning(report) -> None:
-    """Print the human-readable cleaning summary."""
-    print("\n== Cleaning summary ==")
-    print(f"  raw rows          : {report.n_raw}")
-    print(f"  invalid timestamps: {report.n_invalid_timestamp}")
-    print(f"  outside 2023      : {report.n_out_of_window}")
-    print(f"  inconsistent time : {report.n_inconsistent_timestamps}")
-    print(f"  duplicate stamps  : {report.n_duplicate_timestamps}")
-    print(f"  impossible values : {report.n_hard_invalid}  {report.invalid_counts}")
-    print(f"  rows remaining    : {report.n_clean}  ({report.removed_pct:.2f} % removed)")
-    for label, count in report.sentinel_counts.items():
-        print(f"  flagged           : {label}: {count}")
-    if not report.gap_summary.empty:
-        gaps = report.gap_summary
-        print(
-            "  sampling gaps     : "
-            f"{int(gaps['n_gaps'].sum())} gaps > {config.MAX_GAP_SECONDS:.0f} s "
-            f"(largest {gaps['largest_gap_s'].max():.0f} s)"
-        )
+def save_csv(df, filename):
+    """Save a summary table as CSV under results/tables/."""
+    TABLE_DIR.mkdir(parents=True, exist_ok=True)
+    path = TABLE_DIR / filename
+    df.to_csv(path, index=False)
+    return path
 
 
-def run_clean(data_path: str):
-    """Load and clean the raw file; write the quality tables."""
-    raw = load_raw_data(data_path)
-    print(f"\nLoaded {len(raw):,} rows x {raw.shape[1]} columns from {data_path}")
+def main():
+    args = parse_args()
 
-    clean, report = clean_telemetry(raw)
-    clean = add_elapsed_time(clean)
-    report_cleaning(report)
-
-    quality_table = quality.build_quality_table(report)
-    trip_table = quality.build_trip_table(clean)
-    csv_path, md_path = quality.write_quality_report(report, quality_table, trip_table)
-
-    print("\n== Data-quality table ==")
-    print(quality_table.to_string(index=False))
-    print(f"\n  saved: {csv_path}")
-    print(f"  saved: {md_path}")
-    return clean, report
-
-
-def run_explore(clean) -> None:
-    """Create the exploratory figures."""
-    print("\n== Figures ==")
-    for path in (
-        exploration.plot_trip_timeseries(clean, trip=1),
-        exploration.plot_voltage_channel(clean),
-        exploration.plot_pedal_response(clean),
-        exploration.plot_eco_regime(clean, trip=4),
-    ):
-        print(f"  saved: {path}")
-
-
-def run_baseline(clean, test_fraction: float) -> None:
-    """Chronological split and the training-mean baseline."""
-    print("\n== Chronological split and baseline ==")
-    split = modeling.chronological_split(clean, test_fraction=test_fraction)
-    composition = modeling.split_composition(split)
-
-    print(f"  training rows : {len(split.train):,}")
-    print(f"  test rows     : {len(split.test):,}")
-    print(f"  cut timestamp : {split.split_timestamp}")
-    print(composition.to_string(index=False))
-
-    train_mean = float(split.train[config.TARGET].mean())
-    predictions = modeling.baseline_predict(split.train, split.test)
-    metrics = modeling.regression_metrics(split.test[config.TARGET], predictions)
-    metrics_table = pd.DataFrame(
-        [
-            {
-                "model": "baseline_train_mean",
-                "features": "(none)",
-                **{key: value for key, value in metrics.items() if key != "n"},
-                "n_test": metrics["n"],
-            }
-        ]
-    )
-
-    print(f"\n  training-mean prediction: {train_mean:.2f} A")
-    print(
-        f"  test MAE = {metrics['MAE']:.2f} A | RMSE = {metrics['RMSE']:.2f} A "
-        f"| bias = {metrics['bias']:.2f} A | R2 = {metrics['R2']:.3f}"
-    )
-
-    save_table(composition, "split_composition", "Chronological split composition")
-    save_table(metrics_table, "baseline_metrics", "Baseline (training-mean) metrics")
-
-
-def run_model(clean, test_fraction: float, tune_rf: bool = True) -> None:
-    """Physics calibration, Random Forest, comparison and error analysis."""
-    print("\n== Modelling ==")
-    features = build_features(clean)
-
-    split = modeling.chronological_split(features, test_fraction=test_fraction)
-    print(f"  training rows : {len(split.train):,}")
-    print(f"  test rows     : {len(split.test):,}")
-    print(f"  cut timestamp : {split.split_timestamp}")
-
-    metrics, predictions, extras = modeling.evaluate_models(split, tune_rf=tune_rf)
-    calibration = extras["calibration"]
-
-    print("\n  Test performance (same held-out rows):")
-    print(metrics[["method", "MAE_A", "RMSE_A", "bias_A", "R2", "n_test"]].to_string(index=False))
-
-    print(f"\n  Physics calibration fitted on {calibration.n_fit_rows:,} training rows:")
-    print(calibration.interpretation().to_string(index=False))
-
-    if extras["rf_cv_mae"] is not None:
-        print(f"\n  Random Forest: CV MAE = {extras['rf_cv_mae']:.2f} A")
-    print(f"  best parameters: {extras['rf_params']}")
-    print(f"  feature importance: {extras['rf_importances']}")
-
-    # ---- robustness check: every driver in the test set -------------------
-    print("\n== Robustness check: per-trip chronological split ==")
-    per_trip = modeling.per_trip_split(features, test_fraction=test_fraction)
-    metrics_pt, predictions_pt, _ = modeling.evaluate_models(per_trip, tune_rf=False)
-    print(metrics_pt[["method", "MAE_A", "bias_A", "n_test"]].to_string(index=False))
-
-    # ---- error analysis ---------------------------------------------------
-    analysed = modeling.add_operating_regime(predictions)
-    error_speed = modeling.error_table(analysed, "speed_band", METHODS)
-    error_regime = modeling.error_table(analysed, "regime", METHODS)
-    error_grade = modeling.error_table(analysed, "grade_band", METHODS)
-
-    print("\n  MAE by operating regime [A]:")
-    print(error_regime.pivot(index="regime", columns="method", values="MAE_A").round(2).to_string())
-
-    # ---- outputs ----------------------------------------------------------
-    save_table(metrics, "model_comparison", "Model comparison (global chronological split)")
-    save_table(metrics_pt, "model_comparison_per_trip", "Model comparison (per-trip split)")
-    save_table(calibration.interpretation(), "physics_coefficients", "Physics calibration coefficients")
-    save_table(error_speed, "error_by_speed", "MAE by speed band")
-    save_table(error_regime, "error_by_regime", "MAE by operating regime")
-    save_table(error_grade, "error_by_grade", "MAE by grade band")
-    # Row-level predictions are a working file, not a report: CSV only.
-    config.TABLE_DIR.mkdir(parents=True, exist_ok=True)
-    predictions_path = config.TABLE_DIR / "test_predictions.csv"
-    analysed.to_csv(predictions_path, index=False)
-    print(f"  saved: {predictions_path}")
-
-    print("\n== Model figures ==")
-    test_trip = int(predictions[config.GROUP_COL].iloc[0])
-    for path in (
-        diagnostics.plot_model_comparison(metrics),
-        diagnostics.plot_error_analysis(error_speed, error_regime),
-        diagnostics.plot_prediction_window(predictions, trip=test_trip, minutes=25),
-    ):
-        print(f"  saved: {path}")
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    set_seeds()
+    # Fix random seeds and Matplotlib plot style for reproducible results
+    random.seed(RANDOM_SEED)
+    np.random.seed(RANDOM_SEED)
     apply_style()
 
-    try:
-        clean, _ = run_clean(args.data)
-        if args.stage in ("explore", "all"):
-            run_explore(clean)
-        if args.stage in ("baseline", "all"):
-            run_baseline(clean, args.test_fraction)
-        if args.stage in ("model", "all"):
-            run_model(clean, args.test_fraction, tune_rf=not args.no_tune)
-    except DataLoadError as error:
-        print(f"\nERROR: {error}", file=sys.stderr)
-        return 2
+    # 1. Load and clean raw telemetry data
+    raw = load_data(args.data)
+    clean, summary = clean_data(raw)
+    quality_table = build_quality_table(summary)
+    trip_table = build_trip_table(clean)
+
+    print(f"\n[1/7] Data cleaning ({summary['n_raw']:,} -> {summary['n_clean']:,} rows)")
+    print(quality_table.to_string(index=False))
+    save_csv(quality_table, "data_quality_report.csv")
+    save_csv(trip_table, "trip_summary.csv")
+
+    # 2. Save exploratory figures (fig01 - fig04)
+    print("\n[2/7] Exploratory figures")
+    for path in (
+        plot_trip_timeseries(clean, trip=1),
+        plot_voltage_quality(clean),
+        plot_pedal_response(clean),
+        plot_eco_comparison(clean, trip=4),
+    ):
+        print(f"  saved: {path}")
+
+    # 3. Engineer features and split chronologically (80% train, 20% test)
+    featured = add_features(clean)
+    train, test = split_by_time(featured, test_fraction=TEST_FRACTION)
+    comp = split_summary(train, test)
+    save_csv(comp, "split_composition.csv")
+
+    print(f"\n[3/7] Chronological split (cut: {test[TIME_COL].iloc[0]})")
+    print(comp.to_string(index=False))
+
+    # 4. Train and compare all four models on the same test rows
+    print("\n[4/7] Model comparison (chronological test set)")
+    metrics, predictions, info = evaluate_all_models(train, test, tune_rf=not args.no_tune)
+    print(metrics[["method", "MAE_A", "RMSE_A", "bias_A", "R2", "n_test"]].to_string(index=False))
+
+    print(f"\n  Physics coefficients (fitted on {info['physics_n_fit']:,} training rows):")
+    print(info["physics_table"].to_string(index=False))
+
+    if info["rf_cv_mae"] is not None:
+        print(f"\n  Random Forest CV MAE: {info['rf_cv_mae']:.2f} A")
+    print(f"  Best RF params     : {info['rf_params']}")
+    print(f"  RF importance      : {info['rf_importances']}")
+
+    save_csv(metrics, "model_comparison.csv")
+    save_csv(info["physics_table"], "physics_coefficients.csv")
+
+    # 5. Robustness check: hold out the last 20% of every trip
+    print("\n[5/7] Per-trip robustness check")
+    train_pt, test_pt = split_per_trip(featured, test_fraction=TEST_FRACTION)
+    metrics_pt, _, _ = evaluate_all_models(train_pt, test_pt, tune_rf=False)
+    print(metrics_pt[["method", "MAE_A", "bias_A", "n_test"]].to_string(index=False))
+    save_csv(metrics_pt, "model_comparison_per_trip.csv")
+
+    # 6. Error breakdown by speed band, driving regime, and road grade
+    print("\n[6/7] Error analysis (MAE by driving regime [A])")
+    analysed, err_speed, err_regime, err_grade = analyze_errors(predictions)
+    print(err_regime.pivot(index="regime", columns="method", values="MAE_A").to_string())
+
+    save_csv(err_speed, "error_by_speed.csv")
+    save_csv(err_regime, "error_by_regime.csv")
+    save_csv(err_grade, "error_by_grade.csv")
+    save_csv(analysed, "test_predictions.csv")
+
+    # 7. Save model diagnostic figures (fig05 - fig07)
+    print("\n[7/7] Model figures")
+    test_trip = int(predictions[GROUP_COL].iloc[0])
+    for path in (
+        plot_model_comparison(metrics),
+        plot_error_analysis(err_speed, err_regime),
+        plot_prediction_window(predictions, trip=test_trip, minutes=25),
+    ):
+        print(f"  saved: {path}")
 
     print("\nDone.")
-    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
