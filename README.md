@@ -5,7 +5,7 @@ This project estimates an electric vehicle's signed battery current (`CUR`, in a
 - Positive current (`CUR > 0`): battery discharging.
 - Negative current (`CUR < 0`): regenerative braking.
 
-Term project for *Python for Engineers* at Türk-Alman Üniversitesi (Winter 2026).
+Term project by Can Keçilioğlu (200507025) for *Python for Engineers* at Türk-Alman Üniversitesi (Winter 2026).
 
 - Dataset: [Electric Vehicle Telemetry Dataset (Kaggle)](https://www.kaggle.com/datasets/marceloreis76/electric-vehicle-telemetry-dataset)
 - Project page: [cankecilioglu.dev/work/ev-telemetry](https://cankecilioglu.dev/work/ev-telemetry)
