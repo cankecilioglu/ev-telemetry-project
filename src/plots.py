@@ -4,7 +4,7 @@ from pathlib import Path
 
 import matplotlib
 
-matplotlib.use("Agg")  # save plots to files without opening a GUI window
+matplotlib.use("Agg")  # headless backend: saves PNGs directly without opening GUI windows
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -54,7 +54,7 @@ def _save(fig, filename, directory=FIGURE_DIR):
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / filename
     fig.savefig(path, bbox_inches="tight")
-    plt.close(fig)
+    plt.close(fig)  # close figure to free memory after saving
     return path
 
 
@@ -160,6 +160,7 @@ def matched_eco_summary(df, trip=4):
     during ECO-on windows. Matching speed and pedal removes that bias.
     """
     sub = df.loc[(df[GROUP_COL] == trip) & (df["SPD"] > 5)].copy()
+    # pd.cut uses fixed speed bands; pd.qcut splits ACC into 5 equal-count groups (quintiles)
     sub["speed_band"] = pd.cut(sub["SPD"], bins=[5, 40, 60, 80, 200], labels=["5-40", "40-60", "60-80", "80+"])
     sub["acc_bin"] = pd.qcut(sub["ACC"], 5, duplicates="drop")
 
@@ -168,6 +169,7 @@ def matched_eco_summary(df, trip=4):
     counts = stats.pivot(index=["speed_band", "acc_bin"], columns="ECO_bin", values="count").reindex(columns=[0, 1])
     means.columns, counts.columns = ["off_mean", "on_mean"], ["off_n", "on_n"]
 
+    # Keep only cells that contain both ECO=0 and ECO=1; weight by smaller sample count
     matched = pd.concat([means, counts], axis=1).dropna().reset_index()
     matched["delta"] = matched["on_mean"] - matched["off_mean"]
     matched["weight"] = np.minimum(matched["off_n"], matched["on_n"])

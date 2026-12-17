@@ -1,5 +1,8 @@
 """Core unit tests for cleaning, features, modelling, and plotting helpers.
 
+Tests use small synthetic DataFrames (no raw Kaggle CSV needed) and standard
+'assert' checks so the whole suite runs in ~2 seconds.
+
 Run with:
     pytest -q
 """

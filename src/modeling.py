@@ -30,7 +30,7 @@ MODEL_FEATURES = ["SPD", "accel_mps2", "ACC", "BRK", "ECO_bin", "AIR_bin", "grad
 PHYSICS_FEATURES = ["traction", "aero", "grade", "rolling", "aux_base", "aux_air"]
 METHODS = ("baseline", "linear", "physics", "rf")
 
-# Random Forest hyperparameter grid (tuned with TimeSeriesSplit inside train only)
+# Random Forest grid ('rf__' targets the 'rf' step inside the sklearn Pipeline)
 RF_PARAM_GRID = {
     "rf__n_estimators": [200, 400],
     "rf__max_depth": [12, 20, None],
@@ -53,13 +53,14 @@ def add_features(df):
     out = df.copy()
     groups = out[GROUP_COL]
 
-    # Longitudinal acceleration: a = dv / dt [m/s^2]
+    # Longitudinal acceleration per trip (groupby prevents mixing trip boundaries)
     dt = out[TIME_COL].groupby(groups).diff().dt.total_seconds()
     dv = out["SPD"].groupby(groups).diff() / 3.6
+    # Vectorized if-else (faster than a loop); errstate hides NaN division warnings
     with np.errstate(divide="ignore", invalid="ignore"):
         out["accel_mps2"] = np.where(dt > 0, dv.to_numpy() / dt.to_numpy(), np.nan)
 
-    # Trailing road grade: rise / run over the last ~30 s [%]
+    # Trailing road grade: shift(15) looks ~30 s backward only (no future data)
     alt = out["ALT"].where(out["ALT"] > 0)  # 0 means missing GPS altitude
     d_alt = alt - alt.groupby(groups).shift(GRADE_WINDOW)
     d_dist_km = out["ODO"] - out["ODO"].groupby(groups).shift(GRADE_WINDOW)
@@ -153,6 +154,7 @@ def fit_physics_model(train):
     y = train[TARGET]
     valid = X.notna().all(axis=1) & y.notna()
 
+    # Ordinary least squares without extra intercept (aux_base = 1/V_nom IS P_base)
     beta, *_ = np.linalg.lstsq(X.loc[valid].to_numpy(), y.loc[valid].to_numpy(), rcond=None)
     return beta, int(valid.sum())
 
@@ -160,7 +162,7 @@ def fit_physics_model(train):
 def predict_physics(df, beta):
     """Predict battery current [A] from fitted physics coefficients."""
     X = build_physics_matrix(df)[PHYSICS_FEATURES].fillna(0.0)
-    return X.to_numpy() @ beta
+    return X.to_numpy() @ beta  # '@' is matrix-vector multiplication
 
 
 def physics_summary(beta):
@@ -184,6 +186,8 @@ def physics_summary(beta):
 
 def fit_random_forest(train, tune=True):
     """Fit a median imputer + Random Forest (with optional TimeSeriesSplit tuning)."""
+    # Keeping imputer inside Pipeline fits medians on train folds only (no leakage)
+    # random_state fixes tree sampling; n_jobs=-1 uses all CPU cores in parallel
     pipe = Pipeline([
         ("imputer", SimpleImputer(strategy="median")),
         ("rf", RandomForestRegressor(random_state=RANDOM_SEED, n_jobs=-1)),
@@ -195,6 +199,7 @@ def fit_random_forest(train, tune=True):
         pipe.fit(train[MODEL_FEATURES], train[TARGET])
         return pipe, {"n_estimators": 300, "max_depth": 12, "min_samples_leaf": 1}, None
 
+    # TimeSeriesSplit preserves time order; sklearn maximizes score so MAE is negated
     search = GridSearchCV(
         pipe,
         param_grid=RF_PARAM_GRID,
@@ -304,6 +309,7 @@ def _error_by_group(df, col, order):
                 "bias_A": round(float(residual.mean()), 2),
             })
     table = pd.DataFrame(rows)
+    # Categorical with ordered=True keeps physical bin order (stops '100+' sorting early)
     present = [label for label in order if label in set(table[col])]
     table[col] = pd.Categorical(table[col], categories=present, ordered=True)
     return table.sort_values([col, "method"], kind="mergesort").reset_index(drop=True)
@@ -312,6 +318,7 @@ def _error_by_group(df, col, order):
 def analyze_errors(predictions):
     """Break down test errors by speed band, pedal regime, and road grade."""
     df = predictions.copy()
+    # pd.cut assigns fixed numeric ranges; np.select acts like vectorized if/elif/else
     df["speed_band"] = pd.cut(df["SPD"], bins=[-0.1, 20, 40, 60, 80, 100, 200], labels=SPEED_BANDS)
     df["grade_band"] = pd.cut(df["grade_pct"], bins=[-15.1, -2, 2, 15.1], labels=GRADE_BANDS)
     df["regime"] = np.select(

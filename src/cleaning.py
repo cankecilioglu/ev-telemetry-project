@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pandas as pd
 
-# Project folders (resolved relative to this file so the project is portable)
+# Portable project paths: parents[1] goes two levels up from src/cleaning.py
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_PATH = PROJECT_ROOT / "data" / "raw" / "dataset.csv"
 FIGURE_DIR = PROJECT_ROOT / "results" / "figures"
@@ -104,11 +104,12 @@ def _find_inconsistent_timestamps(df, tolerance_s=120.0):
     In this dataset, id follows the true recording order. A few rows have
     corrupted hour/minute values and jump hours away from their neighbors.
     """
+    # Stable sort by recording order (mergesort preserves original order on ties)
     ordered = df.sort_values([GROUP_COL, "id"], kind="mergesort")
     epoch = pd.Timestamp("1970-01-01", tz="UTC")
     seconds = (ordered[TIME_COL] - epoch).dt.total_seconds()
 
-    # Compare each timestamp with the median of its 11 nearest neighbors
+    # transform() returns the same length as df so we can subtract directly
     local_median = seconds.groupby(ordered[GROUP_COL]).transform(
         lambda s: s.rolling(11, center=True, min_periods=1).median()
     )
@@ -121,9 +122,9 @@ def clean_data(df):
         "n_raw": len(df),
         "missing_cells": int(df.isna().sum().sum()),
     }
-    work = df.copy()
+    work = df.copy()  # copy so the original raw DataFrame is never modified
 
-    # 1. Build UTC timestamps and drop rows that cannot be parsed
+    # 1. Build UTC timestamps and drop rows that cannot be parsed (~ negates mask)
     work[TIME_COL] = build_timestamp(work)
     bad_ts = work[TIME_COL].isna()
     summary["n_invalid_ts"] = int(bad_ts.sum())
@@ -160,7 +161,7 @@ def clean_data(df):
     work["ECO_bin"] = work["ECO"].map(ECO_MAP)
     work["AIR_bin"] = work["AIR"].map(AIR_MAP)
 
-    # 7. Flag noisy/missing sensor channels instead of deleting valid rows
+    # 7. Flag noisy channels instead of deleting (* unpacks (low, high) tuple)
     work["vol_valid"] = work["VOL"].between(*VALID_RANGES["VOL"])
     work["gps_valid"] = (
         work["LAT"].between(*VALID_RANGES["LAT"])

@@ -47,6 +47,7 @@ def parse_args():
     """Read optional command-line arguments."""
     parser = argparse.ArgumentParser(description="EV battery current estimation pipeline.")
     parser.add_argument("--data", default=str(DATA_PATH), help="Path to raw CSV file.")
+    # --no-tune sets args.no_tune = True to skip grid search (~10 s fast run)
     parser.add_argument("--no-tune", action="store_true", help="Skip Random Forest grid search.")
     return parser.parse_args()
 
@@ -62,7 +63,7 @@ def save_csv(df, filename):
 def main():
     args = parse_args()
 
-    # Fix random seeds and Matplotlib plot style for reproducible results
+    # Fix random seeds so Random Forest gives the exact same results on every run
     random.seed(RANDOM_SEED)
     np.random.seed(RANDOM_SEED)
     apply_style()
@@ -143,5 +144,6 @@ def main():
     print("\nDone.")
 
 
+# Only run main() when called directly (not when imported by another file)
 if __name__ == "__main__":
     main()
